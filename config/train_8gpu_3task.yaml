@@ -1,14 +1,25 @@
 # VivaModel - 8GPU - 3 Task (fold_clothes + toilet_paper + stack_box)
-# 7-frame: [blank, state, cam_left, cam_right, cam_high, future_state, value]
-# Mask:    [  1,    1,      1,         1,        1,          0,           0  ]
-# Data is shuffled across all tasks during training.
+# 10-frame (milestone images are CONDITIONING, not predicted):
+#  [blank, state, cam_left, cam_right, cam_high,
+#   milestone_cam_left, milestone_cam_right, milestone_cam_high,
+#   future_state, value]
+# Mask: [1,1,1,1,1, 1,1,1, 0,0]
+# Contrastive: each step does a doubled-batch forward (positive = correct
+# milestone, negative = wrong-stage milestone via in-batch shuffle), and a
+# hinge loss enforces V_pos > V_neg + margin.
 
 common:
-  num_latent_frames: 7
+  num_latent_frames: 10
   video_height: 384
   video_width: 320
 
 dataset:
+  # Per-task `cosmos_labels_paths` (or `data_paths_cosmos_labels` parallel
+  # to data_paths) maps each LeRobot data path to a JSONL produced by
+  # tools/run_cosmos_label.py with rows:
+  #   {"episode_index": int, "frame_index": int, "stage_label": int,
+  #    "sim": float, "correct": 0|1}
+  # Required when training.cosmos_contrast.enabled = true.
   tasks:
     - task_id: "fold_clothes"
       t5_embedding_path: "fold_shirt.pt"
@@ -17,6 +28,9 @@ dataset:
         - "data_path2"
         - "data_path3"
         - "data_path4"
+      # cosmos_labels_paths:
+      #   "data_path1": "cosmos_labels/fold_clothes_a.jsonl"
+      #   "data_path2": "cosmos_labels/fold_clothes_b.jsonl"
     - task_id: "toilet_paper"
       t5_embedding_path: "t5_clean_paper_towel.pt"
       data_paths:
@@ -52,6 +66,8 @@ training:
   gradient_accumulation_steps: 1
   loss_weight_future_state: 0.5
   loss_weight_value: 1.0
+  loss_weight_contrast: 0.1
+  contrast_margin: 0.2
   scheduler_type: "linear"
   warmup_steps: 500
   cycle_length: 100000
@@ -59,6 +75,33 @@ training:
   f_min: 0.1
   grad_clip_norm: 1.0
   use_amp: true
+
+  # Optional subgoal predictor (separate nn.Module trained jointly).
+  # When enabled, runs CE loss on stage_label, logs sg_n_pos/neg/drop
+  # from sample_collector.split_batch (idea.md §2.4). Default off.
+  subgoal_predictor:
+    enabled: false
+    num_classes: 4          # K — set to your dataset's max stage_label + 1
+    latent_channels: 16     # match VivaModel.latent_c
+    hidden: 256
+    learning_rate: 1.0e-4
+    ce_weight: 1.0
+    conf_threshold: 0.5     # tau in idea.md; samples with c <= tau are dropped from P/N
+    # Value-side contrastive loss (idea.md §3.1). Pulls V(s_p) > V(s_n) + margin
+    # for samples split by predictor correctness. Set weight > 0 to enable.
+    value_contrast_weight: 0.0
+    value_contrast_margin: 0.2
+
+  # Offline cosmos_predict2.5 correctness contrast (idea.md §3.1 with
+  # generative ĝ from cosmos). Reads `cosmos_correct` from each batch
+  # (populated by viva_dataset from the JSONL produced by
+  # tools/run_cosmos_label.py) and pulls V(s_p) > V(s_n) + margin.
+  # Independent of subgoal_predictor above; both can run together.
+  cosmos_contrast:
+    enabled: false
+    weight: 0.1
+    margin: 0.2
+    sim_threshold: 0.0      # >0: drop low-similarity samples from P/N
 
 system:
   checkpoint_dir: "./checkpoints/3task"

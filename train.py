@@ -28,6 +28,10 @@ from viva_dataset import (
     compute_dataset_state_stats
 )
 from utils.scheduler import create_scheduler
+from subgoal_predictor import SubgoalPredictor
+from sample_collector import (
+    split_batch, split_batch_by_correct, contrastive_hinge_loss,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +69,10 @@ class VivaTrainer:
         save_interval=1000, tb_writer=None, accelerator=None,
         config=None, t5_embedding_path=None,
         t5_embedding_paths=None,
+        subgoal_predictor=None,
     ):
         self.model = model
+        self.subgoal_predictor = subgoal_predictor  # nn.Module or None
         self.train_dataloader = train_dataloader
         self.optimizer = optimizer
         self.scheduler = scheduler
@@ -145,6 +151,26 @@ class VivaTrainer:
         cam_left = batch['cam_left_wrist'].to(self.device, dtype=self.dtype)
         cam_right = batch['cam_right_wrist'].to(self.device, dtype=self.dtype)
 
+        # Milestone observations (conditioning input; selected by stage_label in dataset)
+        ms_cam_high = batch['milestone_cam_high'].to(self.device, dtype=self.dtype)
+        ms_cam_left = batch['milestone_cam_left_wrist'].to(self.device, dtype=self.dtype)
+        ms_cam_right = batch['milestone_cam_right_wrist'].to(self.device, dtype=self.dtype)
+
+        # Stage-aware in-batch shuffle to construct WRONG-stage milestone negatives.
+        # For each sample i, pick another sample j with stage_label[j] != stage_label[i];
+        # if no such j exists, fall back to a random non-self permutation.
+        stage_labels = batch['stage_label'].to(self.device)
+        B = stage_labels.shape[0]
+        perm = torch.arange(B, device=self.device)
+        for i in range(B):
+            cand = (stage_labels != stage_labels[i]).nonzero(as_tuple=True)[0]
+            if cand.numel() == 0:
+                cand = torch.tensor([(i + 1) % B], device=self.device)
+            perm[i] = cand[torch.randint(0, cand.numel(), (1,), device=self.device)]
+        wrong_ms_cam_left = ms_cam_left.index_select(0, perm)
+        wrong_ms_cam_right = ms_cam_right.index_select(0, perm)
+        wrong_ms_cam_high = ms_cam_high.index_select(0, perm)
+
         # Future state
         fut_state = batch['future_state'].to(self.device, dtype=self.dtype)
 
@@ -192,16 +218,96 @@ class VivaTrainer:
                 cam_high=cam_high,
                 future_state=fut_state,
                 value_normalized=value_normalized,
+                milestone_cam_left_wrist=ms_cam_left,
+                milestone_cam_right_wrist=ms_cam_right,
+                milestone_cam_high=ms_cam_high,
+                wrong_milestone_cam_left_wrist=wrong_ms_cam_left,
+                wrong_milestone_cam_right_wrist=wrong_ms_cam_right,
+                wrong_milestone_cam_high=wrong_ms_cam_high,
                 t5_embeddings=t5_emb,
                 return_dict=True
             )
 
             total_loss = loss_dict['total_loss']
+
+            # --- Optional: subgoal predictor (separate nn.Module) -----------
+            # Trained jointly with CE on stage_label. The split (P/N/drop)
+            # from sample_collector is logged so we can monitor virtual
+            # success/failure counts per `idea.md §2.4`.
+            sg_metrics = {}
+            if self.subgoal_predictor is not None:
+                sg_cfg = getattr(self.config.training, 'subgoal_predictor', None)
+                ce_weight = float(getattr(sg_cfg, 'ce_weight', 1.0)) if sg_cfg else 1.0
+                conf_thr = float(getattr(sg_cfg, 'conf_threshold', 0.5)) if sg_cfg else 0.5
+                vc_weight = float(getattr(sg_cfg, 'value_contrast_weight', 0.0)) if sg_cfg else 0.0
+                vc_margin = float(getattr(sg_cfg, 'value_contrast_margin', 0.2)) if sg_cfg else 0.2
+
+                self.subgoal_predictor.train()
+                with torch.no_grad():
+                    cam_left_lat = model.encode_images(cam_left)
+                    cam_right_lat = model.encode_images(cam_right)
+                    cam_high_lat = model.encode_images(cam_high)
+                logits = self.subgoal_predictor(cam_left_lat, cam_right_lat, cam_high_lat)
+                ce = torch.nn.functional.cross_entropy(logits.float(), stage_labels.long())
+                total_loss = total_loss + ce_weight * ce
+
+                split = split_batch(logits, stage_labels.long(), conf_threshold=conf_thr)
+                sg_metrics = {
+                    'sg_ce_loss': ce.detach().item(),
+                    'sg_n_pos': split.n_pos,
+                    'sg_n_neg': split.n_neg,
+                    'sg_n_drop': split.n_drop,
+                    'sg_acc': float((split.pred_ids == stage_labels.long()).float().mean().item()),
+                    'sg_conf_mean': float(split.confidence.mean().item()),
+                }
+
+                # Predictor-driven value contrast (idea.md §3.1). Uses the
+                # per-sample v_pos recovered inside training_step. Skipped
+                # silently if either P or N is empty in this batch.
+                if vc_weight > 0 and 'v_pos' in loss_dict and loss_dict['v_pos'].numel() > 0:
+                    vc = contrastive_hinge_loss(loss_dict['v_pos'], split, margin=vc_margin)
+                    total_loss = total_loss + vc_weight * vc
+                    sg_metrics['sg_value_contrast_loss'] = vc.detach().item()
+
+            # --- Optional: cosmos_predict2.5 offline correctness contrast --
+            # When enabled, P/N split comes from batch['cosmos_correct']
+            # (precomputed by tools/run_cosmos_label.py via similarity
+            # between predicted and true milestone images). Independent of
+            # the K-class subgoal_predictor above.
+            cm_metrics = {}
+            cm_cfg = getattr(self.config.training, 'cosmos_contrast', None)
+            cm_enabled = bool(getattr(cm_cfg, 'enabled', False)) if cm_cfg else False
+            if (cm_enabled and 'cosmos_correct' in batch
+                    and 'v_pos' in loss_dict and loss_dict['v_pos'].numel() > 0):
+                cm_weight = float(getattr(cm_cfg, 'weight', 1.0))
+                cm_margin = float(getattr(cm_cfg, 'margin', 0.2))
+                cm_sim_thr = float(getattr(cm_cfg, 'sim_threshold', 0.0))
+
+                cm_correct = batch['cosmos_correct'].to(self.device)
+                cm_sim = batch.get('cosmos_sim')
+                if cm_sim is not None:
+                    cm_sim = cm_sim.to(self.device)
+                cm_split = split_batch_by_correct(
+                    cm_correct, sim=cm_sim, sim_threshold=cm_sim_thr)
+                cm_metrics = {
+                    'cm_n_pos': cm_split.n_pos,
+                    'cm_n_neg': cm_split.n_neg,
+                    'cm_n_drop': cm_split.n_drop,
+                }
+                if cm_weight > 0 and cm_split.n_pos > 0 and cm_split.n_neg > 0:
+                    cm_loss = contrastive_hinge_loss(
+                        loss_dict['v_pos'], cm_split, margin=cm_margin)
+                    total_loss = total_loss + cm_weight * cm_loss
+                    cm_metrics['cm_contrast_loss'] = cm_loss.detach().item()
+
             self.accelerator.backward(total_loss)
 
             if self.accelerator.sync_gradients:
                 grad_clip = getattr(self.config.training, 'grad_clip_norm', 1.0)
                 self.accelerator.clip_grad_norm_(self.model.parameters(), grad_clip)
+                if self.subgoal_predictor is not None:
+                    self.accelerator.clip_grad_norm_(
+                        self.subgoal_predictor.parameters(), grad_clip)
                 self.optimizer.step()
                 if self.scheduler:
                     self.scheduler.step()
@@ -209,6 +315,8 @@ class VivaTrainer:
 
         metrics = {k: v.item() if torch.is_tensor(v) else v
                    for k, v in loss_dict.items()}
+        metrics.update(sg_metrics)
+        metrics.update(cm_metrics)
         return metrics
 
     def train(self, max_steps=None, max_epochs=None,
@@ -262,6 +370,7 @@ class VivaTrainer:
         running_total_loss = 0.0
         running_state_loss = 0.0
         running_value_loss = 0.0
+        running_contrast_loss = 0.0
         loss_count = 0
         steps_this_epoch = step_in_epoch
 
@@ -298,6 +407,7 @@ class VivaTrainer:
             running_total_loss += metrics['total_loss']
             running_state_loss += metrics['future_state_loss']
             running_value_loss += metrics['value_loss']
+            running_contrast_loss += metrics.get('contrast_loss', 0.0)
             loss_count += 1
 
             lr = self.optimizer.param_groups[0]['lr']
@@ -308,6 +418,8 @@ class VivaTrainer:
                     'total': f"{metrics['total_loss']:.4f}",
                     'fut_st': f"{metrics['future_state_loss']:.4f}",
                     'value': f"{metrics['value_loss']:.4f}",
+                    'ctr': f"{metrics.get('contrast_loss', 0.0):.4f}",
+                    'gap': f"{metrics.get('v_gap_mean', 0.0):+.3f}",
                     'lr': f"{lr:.2e}",
                     'ep': current_epoch,
                 }, refresh=False)
@@ -325,6 +437,8 @@ class VivaTrainer:
                         running_state_loss / loss_count, self.global_step)
                     self.tb_writer.add_scalar('train/avg_value_loss',
                         running_value_loss / loss_count, self.global_step)
+                    self.tb_writer.add_scalar('train/avg_contrast_loss',
+                        running_contrast_loss / loss_count, self.global_step)
                     self.tb_writer.add_scalar('train/epoch', current_epoch, self.global_step)
 
             if self.global_step % self.save_interval == 0:
@@ -355,11 +469,23 @@ def create_model_and_optimizer(config):
     if wan_params:
         param_groups.append({'params': wan_params, 'lr': wan_lr})
 
+    # Optional subgoal predictor (separate nn.Module).
+    subgoal_predictor = None
+    sg_cfg = getattr(config.training, 'subgoal_predictor', None)
+    if sg_cfg is not None and bool(getattr(sg_cfg, 'enabled', False)):
+        subgoal_predictor = SubgoalPredictor(
+            latent_channels=int(getattr(sg_cfg, 'latent_channels', 16)),
+            num_classes=int(sg_cfg.num_classes),
+            hidden=int(getattr(sg_cfg, 'hidden', 256)),
+        )
+        sg_lr = float(getattr(sg_cfg, 'learning_rate', base_lr))
+        param_groups.append({'params': list(subgoal_predictor.parameters()), 'lr': sg_lr})
+
     optimizer = torch.optim.AdamW(
         param_groups, weight_decay=config.training.weight_decay, betas=(0.9, 0.95))
     scheduler = create_scheduler(optimizer, config)
 
-    return model, optimizer, scheduler
+    return model, optimizer, scheduler, subgoal_predictor
 
 
 def create_dataloaders(config, rank, world_size):
@@ -395,6 +521,48 @@ def create_dataloaders(config, rank, world_size):
     future_offset = getattr(config.dataset, 'future_offset', 75)
     max_samples = getattr(config.dataset, 'max_samples', None)
 
+    # Build labels_paths: data_path -> JSONL of frame labels (from
+    # tools/collect_milestone_data.py). Two ways to spell it in YAML:
+    # 1) dataset.labels_paths: { "/abs/path/dataA": "labels/A.jsonl", ... }
+    # 2) per-data_path entries (multi-task): tasks[i].labels_paths or
+    #    tasks[i].data_paths_labels: list parallel to data_paths.
+    labels_paths: Dict[str, str] = {}
+    raw_lp = getattr(config.dataset, 'labels_paths', None)
+    if raw_lp is not None:
+        labels_paths.update({str(k): str(v) for k, v in dict(raw_lp).items()})
+    if use_multi_task:
+        for tc, raw_tc in zip(task_configs, config.dataset.tasks):
+            tc_lp = getattr(raw_tc, 'labels_paths', None)
+            if tc_lp is not None:
+                labels_paths.update({str(k): str(v) for k, v in dict(tc_lp).items()})
+            tc_lp_list = getattr(raw_tc, 'data_paths_labels', None)
+            if tc_lp_list is not None:
+                for dp, lp in zip(tc['data_paths'], list(tc_lp_list)):
+                    if lp:
+                        labels_paths[str(dp)] = str(lp)
+    if labels_paths:
+        logger.info(f"Loading milestone labels for {len(labels_paths)} sub-dataset(s)")
+
+    # Same shape as labels_paths but for the cosmos_predict2.5 offline
+    # correctness JSONL (produced by tools/run_cosmos_label.py).
+    cosmos_labels_paths: Dict[str, str] = {}
+    raw_cm = getattr(config.dataset, 'cosmos_labels_paths', None)
+    if raw_cm is not None:
+        cosmos_labels_paths.update({str(k): str(v) for k, v in dict(raw_cm).items()})
+    if use_multi_task:
+        for tc, raw_tc in zip(task_configs, config.dataset.tasks):
+            tc_cm = getattr(raw_tc, 'cosmos_labels_paths', None)
+            if tc_cm is not None:
+                cosmos_labels_paths.update({str(k): str(v) for k, v in dict(tc_cm).items()})
+            tc_cm_list = getattr(raw_tc, 'data_paths_cosmos_labels', None)
+            if tc_cm_list is not None:
+                for dp, lp in zip(tc['data_paths'], list(tc_cm_list)):
+                    if lp:
+                        cosmos_labels_paths[str(dp)] = str(lp)
+    if cosmos_labels_paths:
+        logger.info(f"Loading cosmos correctness labels for "
+                    f"{len(cosmos_labels_paths)} sub-dataset(s)")
+
     if use_multi_task:
         train_dataset = VivaDataset(
             video_height=config.common.video_height,
@@ -403,6 +571,8 @@ def create_dataloaders(config, rank, world_size):
             max_samples=max_samples,
             future_offset=future_offset,
             task_configs=task_configs,
+            labels_paths=labels_paths or None,
+            cosmos_labels_paths=cosmos_labels_paths or None,
         )
     else:
         train_dataset = VivaDataset(
@@ -412,6 +582,8 @@ def create_dataloaders(config, rank, world_size):
             state_stats=state_stats,
             max_samples=max_samples,
             future_offset=future_offset,
+            labels_paths=labels_paths or None,
+            cosmos_labels_paths=cosmos_labels_paths or None,
         )
 
     logger.info(f"Viva dataset size: {len(train_dataset)}, future_offset: {future_offset}")
@@ -488,14 +660,28 @@ def main():
 
     try:
         logger.info("Creating Viva model...")
-        model, optimizer, scheduler = create_model_and_optimizer(config)
+        model, optimizer, scheduler, subgoal_predictor = create_model_and_optimizer(config)
 
         logger.info("Creating Viva dataloaders...")
         train_dataloader, task_configs = create_dataloaders(config, rank, world_size)
 
         logger.info("Preparing with Accelerator...")
-        model, optimizer, train_dataloader, scheduler = accelerator.prepare(
-            model, optimizer, train_dataloader, scheduler)
+        if subgoal_predictor is not None:
+            model, optimizer, train_dataloader, scheduler, subgoal_predictor = (
+                accelerator.prepare(
+                    model, optimizer, train_dataloader, scheduler, subgoal_predictor))
+            # accelerator.prepare auto-tracks `model`/`optimizer`/`scheduler`
+            # for save_state/load_state, but the extra predictor must be
+            # registered explicitly so its weights persist across resumes.
+            accelerator.register_for_checkpointing(subgoal_predictor)
+            sg_inner = (subgoal_predictor.module
+                        if hasattr(subgoal_predictor, 'module') else subgoal_predictor)
+            logger.info(
+                f"Subgoal predictor enabled (K={sg_inner.num_classes}), "
+                f"registered for checkpointing")
+        else:
+            model, optimizer, train_dataloader, scheduler = accelerator.prepare(
+                model, optimizer, train_dataloader, scheduler)
 
         # Determine T5 embedding paths
         t5_embedding_paths = None
@@ -525,6 +711,7 @@ def main():
             config=config,
             t5_embedding_path=t5_path,
             t5_embedding_paths=t5_embedding_paths,
+            subgoal_predictor=subgoal_predictor,
         )
 
         resume_from = getattr(config.resume, 'checkpoint_path', None)
